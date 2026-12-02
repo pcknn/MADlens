@@ -3,6 +3,9 @@ import matplotlib.pyplot as plt
 import tensorflow as tf
 import numpy as np
 from pathlib import Path
+from datetime import datetime
+from uuid import uuid4
+import json
 from tensorflow import keras
 from tensorflow.keras import layers
 from sklearn.metrics import (
@@ -14,6 +17,12 @@ from sklearn.metrics import (
     recall_score,
     f1_score
 )
+
+# Change this one value to update all reporting and Grad-CAM example selection.
+REPORTING_THRESHOLD = 0.40
+THRESHOLD_SWEEP = (0.30, 0.35, 0.40, 0.45, 0.50)
+RUN_DIR = Path("evaluation_runs") / (datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8])
+RUN_DIR.mkdir(parents=True, exist_ok=False)
 
 DATA_ROOT = Path("MURA-v1.1_files")
 
@@ -250,7 +259,7 @@ def plot_training_history(history):
 plot_training_history(history)
 
 # threshold tuning
-def test_thresholds(model, dataset, thresholds=[0.30, 0.35, 0.40, 0.45, 0.50]):
+def test_thresholds(model, dataset, thresholds=THRESHOLD_SWEEP):
     y_true = []
     y_probs = []
 
@@ -281,7 +290,7 @@ def test_thresholds(model, dataset, thresholds=[0.30, 0.35, 0.40, 0.45, 0.50]):
 
 test_thresholds(model, valid_ds)
 
-def get_validation_predictions(model, dataset, valid_df, threshold=0.4):
+def get_validation_predictions(model, dataset, valid_df, threshold=REPORTING_THRESHOLD):
     y_true = []
     y_probs = []
 
@@ -354,7 +363,7 @@ def make_confusion_matrix(model, dataset, threshold):
     disp.plot(cmap=plt.cm.Blues)
 
     plt.title(f"Confusion Matrix, threshold={threshold}")
-    plt.savefig(f"confusion_matrix_threshold_{threshold}.png", dpi=300, bbox_inches="tight")
+    plt.savefig(RUN_DIR / f"confusion_matrix_threshold_{threshold}.png", dpi=300, bbox_inches="tight")
     plt.show()
 
     print("\nClassification Report:")
@@ -363,18 +372,56 @@ def make_confusion_matrix(model, dataset, threshold):
         y_pred,
         target_names=["Normal", "Abnormal"]
     ))
-make_confusion_matrix(model, valid_ds, threshold=0.45)
+make_confusion_matrix(model, valid_ds, threshold=REPORTING_THRESHOLD)
 
-threshold = 0.45
 
 valid_predictions_df = get_validation_predictions(
     model,
     valid_ds,
     valid_df,
-    threshold=threshold
+    threshold=REPORTING_THRESHOLD
 )
 
 body_part_results = evaluate_body_part_accuracies(valid_predictions_df)
+
+# Save one self-contained set of outputs from this training run.
+def save_run_results(model, history, final_results, pred_df, body_part_results):
+    model.save(RUN_DIR / "model.keras")
+    pd.DataFrame(history.history).to_csv(RUN_DIR / "training_history.csv", index_label="epoch")
+    pred_df.to_csv(RUN_DIR / "validation_predictions.csv", index=False)
+    body_part_results.to_csv(RUN_DIR / "body_part_results.csv", index=False)
+
+    y_true = pred_df["y_true"].to_numpy()
+    probabilities = pred_df["abnormal_probability"].to_numpy()
+    y_pred = pred_df["y_pred"].to_numpy()
+    rows = []
+    for threshold in THRESHOLD_SWEEP:
+        predicted = (probabilities >= threshold).astype(int)
+        rows.append({
+            "threshold": threshold,
+            "accuracy": accuracy_score(y_true, predicted),
+            "precision": precision_score(y_true, predicted, zero_division=0),
+            "recall": recall_score(y_true, predicted, zero_division=0),
+            "f1": f1_score(y_true, predicted, zero_division=0),
+        })
+    pd.DataFrame(rows).to_csv(RUN_DIR / "threshold_sweep.csv", index=False)
+    report = classification_report(y_true, y_pred, labels=[0, 1],
+                                   target_names=["Normal", "Abnormal"], zero_division=0)
+    (RUN_DIR / "classification_report.txt").write_text(report, encoding="utf-8")
+    pd.DataFrame(confusion_matrix(y_true, y_pred, labels=[0, 1]),
+                 index=["actual_normal", "actual_abnormal"],
+                 columns=["predicted_normal", "predicted_abnormal"]).to_csv(RUN_DIR / "confusion_matrix.csv")
+    metadata = {
+        "reporting_threshold": REPORTING_THRESHOLD,
+        "threshold_sweep": list(THRESHOLD_SWEEP),
+        "validation_images": len(pred_df),
+        "evaluation_at_default_threshold": {name: float(value) for name, value in final_results.items()},
+        "notes": "Keras precision and recall use their default threshold of 0.5; AUC and loss are threshold-independent.",
+    }
+    (RUN_DIR / "run_summary.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    print(f"\nSaved model and evaluation results to: {RUN_DIR.resolve()}")
+
+save_run_results(model, history, final_results, valid_predictions_df, body_part_results)
 
 def gradcam_heatmap(image, model, base_model, last_conv_layer_name="out_relu"):
     if len(image.shape) == 3:
@@ -438,7 +485,7 @@ def overlay_heatmap(image, heatmap, alpha=0.25, power=0.8):
 
     return overlay
 
-def get_correct_examples(model, dataset, threshold=0.4, num_normal=4, num_abnormal=5):
+def get_correct_examples(model, dataset, threshold=REPORTING_THRESHOLD, num_normal=4, num_abnormal=5):
     normal_examples = []
     abnormal_examples = []
 
@@ -555,7 +602,7 @@ def show_selected_gradcam(examples, model, base_model, alpha=0.25):
 selected_examples = get_correct_examples(
     model,
     valid_ds,
-    threshold=0.4,
+    threshold=REPORTING_THRESHOLD,
     num_normal=4,
     num_abnormal=5
 )
