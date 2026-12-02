@@ -9,6 +9,11 @@ MURA-v1.1_files/
 checkpoints/
 saved_model/
 logs/
+evaluation_runs/
+anatomy_group_results/
+anatomy_specific_results/
+comparison_results/
+pooled_results/
 confusion_matrix_threshold_*.png
 
 # Python
